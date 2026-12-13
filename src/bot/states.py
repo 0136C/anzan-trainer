@@ -5,6 +5,7 @@ class AnzanSG(StatesGroup):
     """Состояния окон интерфейса Anzan Trainer."""
     menu = State()
     settings = State()
+    reminders = State()
     stats = State()
     history = State()
     training = State()

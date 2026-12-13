@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from src.bot.dialogs import anzan_dialog
 from src.bot.handlers import router
 from src.db.database import Database
-
+from src.bot.scheduler import reminder_loop
 
 async def main() -> None:
     load_dotenv()
@@ -29,9 +29,11 @@ async def main() -> None:
     dp.include_router(anzan_dialog)
     setup_dialogs(dp)
 
+    scheduler_task = asyncio.create_task(reminder_loop(bot, db))
     try:
         await dp.start_polling(bot)
     finally:
+        scheduler_task.cancel()
         db.close()
 
 

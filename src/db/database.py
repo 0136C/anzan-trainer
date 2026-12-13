@@ -55,6 +55,9 @@ class Database:
                     tasks_per_session INTEGER NOT NULL DEFAULT 10,
                     reminders_enabled INTEGER NOT NULL DEFAULT 0,
                     reminder_time TEXT,
+                    timezone_offset INTEGER NOT NULL DEFAULT 3,
+                    last_reminder_date TEXT,
+                    last_reminder_msg_id INTEGER,
                     created_at TEXT NOT NULL
                 )
                 """
@@ -76,6 +79,22 @@ class Database:
                 )
                 """
             )
+
+            # Безопасная миграция для уже существующего файла anzan.db
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            migrations = [
+                ("timezone_offset", "INTEGER NOT NULL DEFAULT 3"),
+                ("last_reminder_date", "TEXT"),
+                ("last_reminder_msg_id", "INTEGER"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE users ADD COLUMN {col_name} {col_def}"
+                    )
 
     def get_or_create_user(self, telegram_id: int) -> UserProfile:
         row = self._conn.execute(
@@ -117,10 +136,109 @@ class Database:
             self._conn.execute(
                 """
                 UPDATE users
-                SET reminders_enabled = ?, reminder_time = ?
+                SET reminders_enabled = ?, reminder_time = ?, last_reminder_date = NULL
                 WHERE telegram_id = ?
                 """,
                 (int(enabled), reminder_time, telegram_id),
+            )
+
+    def get_reminder_settings(self, telegram_id: int) -> dict:
+        self.get_or_create_user(telegram_id)
+        row = self._conn.execute(
+            """
+            SELECT reminders_enabled, reminder_time, timezone_offset
+            FROM users
+            WHERE telegram_id = ?
+            """,
+            (telegram_id,),
+        ).fetchone()
+        return {
+            "enabled": bool(row["reminders_enabled"]),
+            "time": row["reminder_time"] or "20:00",
+            "tz_offset": int(row["timezone_offset"]),
+        }
+
+    def update_reminder_settings(
+        self,
+        telegram_id: int,
+        enabled: bool | None = None,
+        time_str: str | None = None,
+        tz_offset: int | None = None,
+    ) -> None:
+        self.get_or_create_user(telegram_id)
+        with self._conn:
+            if enabled is not None:
+                self._conn.execute(
+                    """
+                    UPDATE users
+                    SET reminders_enabled = ?,
+                        reminder_time = COALESCE(reminder_time, '20:00')
+                    WHERE telegram_id = ?
+                    """,
+                    (int(enabled), telegram_id),
+                )
+            if time_str is not None:
+                self._conn.execute(
+                    """
+                    UPDATE users
+                    SET reminder_time = ?, last_reminder_date = NULL
+                    WHERE telegram_id = ?
+                    """,
+                    (time_str, telegram_id),
+                )
+            if tz_offset is not None:
+                clamped = max(-12, min(14, tz_offset))
+                self._conn.execute(
+                    """
+                    UPDATE users
+                    SET timezone_offset = ?, last_reminder_date = NULL
+                    WHERE telegram_id = ?
+                    """,
+                    (clamped, telegram_id),
+                )
+
+    def get_users_with_reminders(self) -> list[dict]:
+        rows = self._conn.execute(
+            """
+            SELECT
+                telegram_id,
+                reminder_time,
+                timezone_offset,
+                last_reminder_date,
+                last_reminder_msg_id
+            FROM users
+            WHERE reminders_enabled = 1 AND reminder_time IS NOT NULL
+            """
+        ).fetchall()
+        return [
+            {
+                "telegram_id": row["telegram_id"],
+                "reminder_time": row["reminder_time"],
+                "timezone_offset": int(row["timezone_offset"]),
+                "last_reminder_date": row["last_reminder_date"],
+                "last_reminder_msg_id": row["last_reminder_msg_id"],
+            }
+            for row in rows
+        ]
+
+    def mark_reminder_sent(
+        self, telegram_id: int, date_str: str, msg_id: int | None = None
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE users
+                SET last_reminder_date = ?, last_reminder_msg_id = ?
+                WHERE telegram_id = ?
+                """,
+                (date_str, msg_id, telegram_id),
+            )
+
+    def clear_reminder_msg(self, telegram_id: int) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE users SET last_reminder_msg_id = NULL WHERE telegram_id = ?",
+                (telegram_id,),
             )
 
     def save_session(
