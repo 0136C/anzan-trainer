@@ -5,8 +5,10 @@ import os
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram_dialog import setup_dialogs
 from dotenv import load_dotenv
 
+from src.bot.dialogs import anzan_dialog
 from src.bot.handlers import router
 from src.db.database import Database
 
@@ -24,6 +26,8 @@ async def main() -> None:
     dp = Dispatcher()
     dp["db"] = db
     dp.include_router(router)
+    dp.include_router(anzan_dialog)
+    setup_dialogs(dp)
 
     try:
         await dp.start_polling(bot)

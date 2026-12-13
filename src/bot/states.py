@@ -1,6 +1,11 @@
 from aiogram.fsm.state import State, StatesGroup
 
 
-class TrainingStates(StatesGroup):
-    """Состояния машины состояний (FSM) во время тренировки."""
-    solving = State()
+class AnzanSG(StatesGroup):
+    """Состояния окон интерфейса Anzan Trainer."""
+    menu = State()
+    settings = State()
+    stats = State()
+    history = State()
+    training = State()
+    summary = State()
