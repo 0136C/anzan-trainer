@@ -28,6 +28,17 @@ def _format_tz(offset: int) -> str:
     return f"UTC+{offset}" if offset >= 0 else f"UTC{offset}"
 
 
+def _parse_time_input(raw_text: str) -> str | None:
+    """Принимает 9:56, 09:56, 9.56, 9-56, 9 56 и приводит к ЧЧ:ММ."""
+    match = re.fullmatch(r"(\d{1,2})\s*[:.\-\s]\s*(\d{2})", raw_text.strip())
+    if not match:
+        return None
+    hours, minutes = int(match.group(1)), int(match.group(2))
+    if not (0 <= hours <= 23 and 0 <= minutes <= 59):
+        return None
+    return f"{hours:02d}:{minutes:02d}"
+
+
 async def _safe_delete(message: Message) -> None:
     try:
         await message.delete()
@@ -63,7 +74,7 @@ async def reminders_getter(dialog_manager: DialogManager, **kwargs: Any) -> dict
         "time": cfg["time"],
         "tz_text": _format_tz(cfg["tz_offset"]),
         "local_now": local_now.strftime("%H:%M"),
-        "error_msg": dialog_manager.dialog_data.get("reminder_error", ""),
+        "notice": dialog_manager.dialog_data.get("reminder_notice", ""),
     }
 
 
@@ -140,8 +151,11 @@ async def on_toggle_reminder(
 ) -> None:
     db = _get_db(manager)
     cfg = db.get_reminder_settings(callback.from_user.id)
-    db.update_reminder_settings(callback.from_user.id, enabled=not cfg["enabled"])
-    manager.dialog_data["reminder_error"] = ""
+    new_state = not cfg["enabled"]
+    db.update_reminder_settings(callback.from_user.id, enabled=new_state)
+    manager.dialog_data["reminder_notice"] = (
+        "\n\n✅ Напоминания включены." if new_state else "\n\n🔕 Напоминания выключены."
+    )
 
 
 async def on_preset_time(
@@ -151,7 +165,7 @@ async def on_preset_time(
     time_str = f"{parts[1]}:{parts[2]}"
     db = _get_db(manager)
     db.update_reminder_settings(callback.from_user.id, time_str=time_str, enabled=True)
-    manager.dialog_data["reminder_error"] = ""
+    manager.dialog_data["reminder_notice"] = f"\n\n✅ Время напоминания установлено: <b>{time_str}</b>"
 
 
 async def on_custom_time_input(
@@ -163,14 +177,19 @@ async def on_custom_time_input(
     asyncio.create_task(_safe_delete(message))
     manager.show_mode = ShowMode.EDIT
 
-    value = text.strip()
-    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
-        manager.dialog_data["reminder_error"] = "\n⚠️ Формат времени: ЧЧ:ММ (например, 09:30 или 20:15)"
+    parsed = _parse_time_input(text)
+    if parsed is None:
+        manager.dialog_data["reminder_notice"] = (
+            f"\n\n⚠️ Не удалось распознать «<code>{text.strip()[:20]}</code>».\n"
+            "Введите время в формате <code>9:30</code>, <code>09.30</code> или <code>20 15</code>."
+        )
         return
 
     db = _get_db(manager)
-    db.update_reminder_settings(message.from_user.id, time_str=value, enabled=True)
-    manager.dialog_data["reminder_error"] = ""
+    db.update_reminder_settings(message.from_user.id, time_str=parsed, enabled=True)
+    manager.dialog_data["reminder_notice"] = (
+        f"\n\n✅ Время напоминания установлено: <b>{parsed}</b> (включены)"
+    )
 
 
 async def on_tz_shift(
@@ -179,8 +198,9 @@ async def on_tz_shift(
     db = _get_db(manager)
     cfg = db.get_reminder_settings(callback.from_user.id)
     delta = -1 if button.widget_id == "tz_minus" else 1
-    db.update_reminder_settings(callback.from_user.id, tz_offset=cfg["tz_offset"] + delta)
-    manager.dialog_data["reminder_error"] = ""
+    new_tz = max(-12, min(14, cfg["tz_offset"] + delta))
+    db.update_reminder_settings(callback.from_user.id, tz_offset=new_tz)
+    manager.dialog_data["reminder_notice"] = f"\n\n✅ Часовой пояс обновлён: <b>{_format_tz(new_tz)}</b>"
 
 
 async def on_start_training(
@@ -257,13 +277,14 @@ async def on_num_click(
 
     if action == "ok":
         if not current_input:
-            await callback.answer("Сначала введите число")
+            await callback.answer("Сначала введите число", show_alert=False)
             return
         await _submit_answer(callback.from_user.id, current_input, manager)
         return
 
     if action == "del":
         if not current_input:
+            await callback.answer("Поле ответа уже пустое")
             return
         manager.dialog_data["current_input"] = current_input[:-1]
     else:
@@ -314,10 +335,26 @@ anzan_dialog = Dialog(
             SwitchTo(Const("⚙️ Уровень"), id="btn_settings", state=AnzanSG.settings),
             SwitchTo(Const("⏰ Напоминания"), id="btn_reminders", state=AnzanSG.reminders),
         ),
+        SwitchTo(Const("❓ Справка"), id="btn_help", state=AnzanSG.help),
         state=AnzanSG.menu,
         getter=menu_getter,
     ),
-    # 2. Выбор уровня
+    # 2. Справка
+    Window(
+        Const(
+            "❓ <b>О тренажёре Anzan Trainer</b>\n\n"
+            "Бот помогает развивать скорость и точность устного счёта.\n\n"
+            "• <b>Тренировка:</b> сессия из 10 примеров. Отвечать можно как кнопками на экране, "
+            "так и просто отправляя число с клавиатуры.\n"
+            "• <b>Уровни (1–5):</b> от простого сложения до многошаговых выражений. "
+            "После серии успешных тренировок бот сам предложит повысить уровень.\n"
+            "• <b>Статистика и история:</b> отслеживайте точность и среднее время ответа.\n"
+            "• <b>Напоминания:</b> настройте удобное время и часовой пояс, чтобы заниматься регулярно."
+        ),
+        SwitchTo(Const("◀️ В главное меню"), id="back_help", state=AnzanSG.menu),
+        state=AnzanSG.help,
+    ),
+    # 3. Выбор уровня
     Window(
         Const("Выберите уровень сложности (1 — простой, 5 — многошаговый счёт):"),
         Group(
@@ -334,15 +371,16 @@ anzan_dialog = Dialog(
         state=AnzanSG.settings,
         getter=settings_getter,
     ),
-    # 3. Настройка напоминаний
+    # 4. Настройка напоминаний
     Window(
         Format(
             "⏰ <b>Ежедневные напоминания</b>\n\n"
             "Статус: <b>{status_text}</b>\n"
             "Время: <b>{time}</b>\n"
             "Часовой пояс: <b>{tz_text}</b> (сейчас у вас {local_now})\n\n"
-            "Выберите время кнопкой или отправьте своё в формате <code>ЧЧ:ММ</code>."
-            "{error_msg}"
+            "Выберите время кнопкой или отправьте своё "
+            "(например: <code>9:30</code>, <code>09.30</code> или <code>20 15</code>)."
+            "{notice}"
         ),
         Button(Format("{toggle_btn_text}"), id="btn_toggle_rem", on_click=on_toggle_reminder),
         Row(
@@ -361,7 +399,7 @@ anzan_dialog = Dialog(
         state=AnzanSG.reminders,
         getter=reminders_getter,
     ),
-    # 4. Статистика
+    # 5. Статистика
     Window(
         Format(
             "📊 <b>Ваша статистика</b>\n\n"
@@ -375,14 +413,14 @@ anzan_dialog = Dialog(
         state=AnzanSG.stats,
         getter=stats_getter,
     ),
-    # 5. История
+    # 6. История
     Window(
         Format("📜 <b>Последние тренировки</b>\n\n{history_text}"),
         SwitchTo(Const("◀️ В главное меню"), id="back_history", state=AnzanSG.menu),
         state=AnzanSG.history,
         getter=history_getter,
     ),
-    # 6. Тренировка
+    # 7. Тренировка
     Window(
         Format(
             "{feedback}\n\n"
@@ -415,7 +453,7 @@ anzan_dialog = Dialog(
         state=AnzanSG.training,
         getter=training_getter,
     ),
-    # 7. Итоги тренировки
+    # 8. Итоги тренировки
     Window(
         Format(
             "{feedback}\n\n"
